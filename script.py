@@ -1,9 +1,14 @@
+
 from docx import Document
 from PyPDF2 import PdfReader
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 import re
 import os
+import math
+import pickle
+from collections import Counter, defaultdict
+from heapq import nlargest
 
 from job_matcher import JOB_ROLES, calculate_match
 
@@ -23,6 +28,80 @@ SECTIONS = [
 
 resume_text = ""
 analysis = None
+classifier = None
+
+
+# ---------- LOAD ML MODEL ----------
+
+def load_classifier():
+
+    global classifier
+
+    if classifier is None:
+
+        with open("resume_classifier.pkl", "rb") as file:
+            classifier = pickle.load(file)
+
+    return classifier
+
+
+# ---------- ML CAREER CLASSIFICATION ----------
+
+def predict_resume(text):
+
+    model = load_classifier()
+
+    words = re.findall(r"[a-z]+", str(text).lower())
+
+    words = [
+        word for word in words
+        if len(word) > 2 and word not in model["stopwords"]
+    ]
+
+    counts = Counter(words)
+
+    vector = {
+        word: (1 + math.log(count)) * model["idf"][word]
+        for word, count in counts.items()
+        if word in model["idf"]
+    }
+
+    norm = math.sqrt(
+        sum(value ** 2 for value in vector.values())
+    )
+
+    if norm == 0:
+        return "Unable to classify resume"
+
+    vector = {
+        word: value / norm
+        for word, value in vector.items()
+    }
+
+    category_scores = defaultdict(list)
+
+    for saved_vector, category in zip(
+        model["vectors"], model["categories"]
+    ):
+
+        similarity = sum(
+            value * saved_vector.get(word, 0)
+            for word, value in vector.items()
+        )
+
+        category_scores[category].append(similarity)
+
+    final_scores = {}
+
+    for category, similarities in category_scores.items():
+
+        top_scores = nlargest(model["k"], similarities)
+
+        final_scores[category] = (
+            sum(top_scores) / len(top_scores)
+        )
+
+    return max(final_scores, key=final_scores.get)
 
 
 # ---------- READ RESUME ----------
@@ -147,14 +226,8 @@ def choose_resume():
         text=os.path.basename(file)
     )
 
-    result.delete(
-        "1.0",
-        tk.END
-    )
-
-    graph.delete(
-        "all"
-    )
+    result.delete("1.0", tk.END)
+    graph.delete("all")
 
     result.insert(
         tk.END,
@@ -179,22 +252,16 @@ def analyze_resume():
 
         return
 
-    analysis = analyze(
-        resume_text
-    )
+    try:
+        analysis = analyze(resume_text)
+        show_results()
 
-    (
-        words,
-        found,
-        missing,
-        sections,
-        skills_score,
-        section_score,
-        content_score,
-        total_score
-    ) = analysis
+    except Exception as error:
 
-    show_results()
+        messagebox.showerror(
+            "Analysis Error",
+            str(error)
+        )
 
 
 # ---------- SHOW RESULTS ----------
@@ -219,14 +286,12 @@ def show_results():
         JOB_ROLES[role]
     )
 
-    keywords = get_keywords(
-        resume_text
-    )
+    keywords = get_keywords(resume_text)
 
-    result.delete(
-        "1.0",
-        tk.END
-    )
+    # ML prediction
+    predicted_category = predict_resume(resume_text)
+
+    result.delete("1.0", tk.END)
 
     result.insert(
         tk.END,
@@ -243,6 +308,17 @@ def show_results():
         tk.END,
         f"Resume: {file_label.cget('text')}\n"
         f"Total Words: {words}\n\n"
+    )
+
+    result.insert(
+        tk.END,
+        "ML CAREER CLASSIFICATION\n",
+        "heading"
+    )
+
+    result.insert(
+        tk.END,
+        f"Predicted Career: {predicted_category}\n\n"
     )
 
     result.insert(
@@ -346,9 +422,7 @@ def show_results():
 
 def draw_graph():
 
-    graph.delete(
-        "all"
-    )
+    graph.delete("all")
 
     scores = [
         analysis[4],
@@ -365,30 +439,19 @@ def draw_graph():
     ]
 
     graph_width = 600
-    graph_height = 250
-
     bar_width = 80
     gap = 55
 
     for i, score in enumerate(scores):
 
-        x1 = 35 + i * (
-            bar_width + gap
-        )
-
+        x1 = 35 + i * (bar_width + gap)
         x2 = x1 + bar_width
 
         y2 = 215
-
-        y1 = y2 - (
-            score / 100 * 170
-        )
+        y1 = y2 - (score / 100 * 170)
 
         graph.create_rectangle(
-            x1,
-            y1,
-            x2,
-            y2,
+            x1, y1, x2, y2,
             fill="#4A90E2",
             outline=""
         )
@@ -428,10 +491,7 @@ def save_report():
 
         return
 
-    os.makedirs(
-        "reports",
-        exist_ok=True
-    )
+    os.makedirs("reports", exist_ok=True)
 
     role = role_box.get()
 
@@ -440,9 +500,8 @@ def save_report():
         JOB_ROLES[role]
     )
 
-    keywords = get_keywords(
-        resume_text
-    )
+    keywords = get_keywords(resume_text)
+    predicted_category = predict_resume(resume_text)
 
     (
         words,
@@ -457,11 +516,7 @@ def save_report():
 
     path = "reports/resume_analysis_report.txt"
 
-    with open(
-        path,
-        "w",
-        encoding="utf-8"
-    ) as file:
+    with open(path, "w", encoding="utf-8") as file:
 
         file.write(
             "RESUME ANALYZER REPORT\n"
@@ -477,21 +532,22 @@ def save_report():
         )
 
         file.write(
+            f"Predicted Career: {predicted_category}\n\n"
+        )
+
+        file.write(
             "Skills Found:\n"
-            + ", ".join(found)
-            + "\n\n"
+            + ", ".join(found) + "\n\n"
         )
 
         file.write(
             "Missing Skills:\n"
-            + ", ".join(missing)
-            + "\n\n"
+            + ", ".join(missing) + "\n\n"
         )
 
         file.write(
             "Resume Sections:\n"
-            + ", ".join(sections)
-            + "\n\n"
+            + ", ".join(sections) + "\n\n"
         )
 
         file.write(
@@ -501,25 +557,18 @@ def save_report():
 
         file.write(
             "Matching Job Skills:\n"
-            + ", ".join(matched)
-            + "\n\n"
+            + ", ".join(matched) + "\n\n"
         )
 
         file.write(
             "Missing Job Skills:\n"
-            + ", ".join(missing_job)
-            + "\n\n"
+            + ", ".join(missing_job) + "\n\n"
         )
 
-        file.write(
-            "Top ATS Keywords:\n"
-        )
+        file.write("Top ATS Keywords:\n")
 
         for word, number in keywords:
-
-            file.write(
-                f"- {word}: {number}\n"
-            )
+            file.write(f"- {word}: {number}\n")
 
     messagebox.showinfo(
         "Report Saved",
@@ -531,17 +580,9 @@ def save_report():
 
 window = tk.Tk()
 
-window.title(
-    "Resume Analyzer"
-)
-
-window.geometry(
-    "1000x750"
-)
-
-window.configure(
-    bg="#F4F6F8"
-)
+window.title("Resume Analyzer")
+window.geometry("1000x750")
+window.configure(bg="#F4F6F8")
 
 
 # Header
@@ -552,9 +593,7 @@ header = tk.Frame(
     height=90
 )
 
-header.pack(
-    fill="x"
-)
+header.pack(fill="x")
 
 tk.Label(
     header,
@@ -562,9 +601,7 @@ tk.Label(
     bg="#1F3A5F",
     fg="white",
     font=("Arial", 24, "bold")
-).pack(
-    pady=(15, 2)
-)
+).pack(pady=(15, 2))
 
 tk.Label(
     header,
@@ -584,22 +621,14 @@ file_frame = tk.Frame(
     relief="solid"
 )
 
-file_frame.pack(
-    fill="x",
-    padx=25,
-    pady=15
-)
+file_frame.pack(fill="x", padx=25, pady=15)
 
 tk.Label(
     file_frame,
     text="Resume",
     bg="white",
     font=("Arial", 12, "bold")
-).pack(
-    side="left",
-    padx=15,
-    pady=15
-)
+).pack(side="left", padx=15, pady=15)
 
 file_label = tk.Label(
     file_frame,
@@ -610,9 +639,7 @@ file_label = tk.Label(
     anchor="w"
 )
 
-file_label.pack(
-    side="left"
-)
+file_label.pack(side="left")
 
 tk.Button(
     file_frame,
@@ -623,10 +650,7 @@ tk.Button(
     font=("Arial", 10, "bold"),
     padx=10,
     pady=5
-).pack(
-    side="right",
-    padx=15
-)
+).pack(side="right", padx=15)
 
 
 # Job role section
@@ -638,22 +662,14 @@ role_frame = tk.Frame(
     relief="solid"
 )
 
-role_frame.pack(
-    fill="x",
-    padx=25,
-    pady=5
-)
+role_frame.pack(fill="x", padx=25, pady=5)
 
 tk.Label(
     role_frame,
     text="Target Job Role",
     bg="white",
     font=("Arial", 11, "bold")
-).pack(
-    side="left",
-    padx=15,
-    pady=12
-)
+).pack(side="left", padx=15, pady=12)
 
 role_box = ttk.Combobox(
     role_frame,
@@ -662,14 +678,12 @@ role_box = ttk.Combobox(
     width=30
 )
 
-role_box.pack(
-    side="left"
-)
-
+role_box.pack(side="left")
 role_box.current(0)
 
 
 def role_changed(event):
+
     if analysis:
         show_results()
 
@@ -678,7 +692,6 @@ role_box.bind(
     "<<ComboboxSelected>>",
     role_changed
 )
-
 
 tk.Button(
     role_frame,
@@ -689,10 +702,7 @@ tk.Button(
     font=("Arial", 10, "bold"),
     padx=12,
     pady=5
-).pack(
-    side="right",
-    padx=15
-)
+).pack(side="right", padx=15)
 
 
 # Main content
@@ -731,9 +741,7 @@ tk.Label(
     text="Analysis Results",
     bg="white",
     font=("Arial", 13, "bold")
-).pack(
-    pady=10
-)
+).pack(pady=10)
 
 result = tk.Text(
     result_frame,
@@ -782,9 +790,7 @@ tk.Label(
     text="Score Graph",
     bg="white",
     font=("Arial", 13, "bold")
-).pack(
-    pady=10
-)
+).pack(pady=10)
 
 graph = tk.Canvas(
     graph_frame,
@@ -794,9 +800,7 @@ graph = tk.Canvas(
     highlightthickness=0
 )
 
-graph.pack(
-    padx=10
-)
+graph.pack(padx=10)
 
 
 # Bottom buttons
@@ -806,9 +810,7 @@ bottom = tk.Frame(
     bg="#F4F6F8"
 )
 
-bottom.pack(
-    pady=10
-)
+bottom.pack(pady=10)
 
 tk.Button(
     bottom,
@@ -819,27 +821,18 @@ tk.Button(
     font=("Arial", 10, "bold"),
     width=18,
     pady=7
-).pack(
-    side="left",
-    padx=8
-)
+).pack(side="left", padx=8)
 
 tk.Button(
     bottom,
     text="Clear",
-    command=lambda: result.delete(
-        "1.0",
-        tk.END
-    ),
+    command=lambda: result.delete("1.0", tk.END),
     bg="#757575",
     fg="white",
     font=("Arial", 10, "bold"),
     width=18,
     pady=7
-).pack(
-    side="left",
-    padx=8
-)
+).pack(side="left", padx=8)
 
 
 window.mainloop()
